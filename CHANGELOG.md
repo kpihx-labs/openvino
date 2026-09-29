@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.5.0 - 2026-09-16
+
+- serve: SINGLE owner for the model. The streaming and the non-streaming path are now driven by the SAME worker subprocess, so the parent process never builds a pipeline. Resident memory drops from two copies to one: measured peak 26.2G -> 19.5G (load transient), steady state 12.5G, and parent RSS ~0.4G instead of ~10G. Repeating the exact sequence that used to add a second copy (non-streaming then streaming on the same model) now reports an unchanged peak and reuses the same worker PID
+- serve: remove `_load` and `_current`, dead once the parent stopped owning a model. `_loaded_model_name` now reports the model held by the live worker, and `/v1/unload` shuts the worker down under the worker lock (no race with a concurrent spawn)
+- serve: extract `_bridge_worker_events`, `_start_worker_run` and `_metrics_from_result` so both response shapes share ONE code path; the inline duplicate bridge is gone
+- serve: a worker failure on the non-streaming path now answers HTTP 502 with a typed `{error: {type, message}}` body instead of an empty completion
+- serve: the bridge always sets `done` in its `finally`, so a waiter can never hang even if the bridge thread itself fails
+- serve: drop `_result_text` (dead once the parent stopped reading pipeline results; the text always comes from the worker streamer)
+- tests: 22 (was 21), adding a guard that `_build_pipeline` is never called inside the parent process
+
 ## 0.4.0 - 2026-09-16
 
 - serve: per-model overrides via `<model_dir>/server.overrides.json`: any key wins over the global default, so a model carries its own tuning wherever it is copied. Resolution order: request body > model override > `config.py`. Supported keys: `enable_thinking`, `max_context`, `default_output_tokens`, `device`, `performance_hint`, `num_streams`, `kv_cache_precision`, `extra_properties`. An override may lower the context but never exceed what the model itself declares

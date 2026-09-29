@@ -113,6 +113,25 @@ prefill), the server emits a `: keepalive` SSE comment every
 If the worker process dies mid-request, the client receives an explicit
 `WorkerDied` error and a `[DONE]` terminator instead of an endless wait.
 
+## One owner for the model
+
+The model lives in exactly ONE place: the worker subprocess. Both the streaming
+and the non-streaming response are driven by the same worker run, so the server
+process never builds a pipeline of its own.
+
+```
+POST /v1/chat/completions
+   -> _start_worker_run()          acquires _gen_lock, spawns/reuses the worker
+        -> worker subprocess       the ONLY process holding the model
+             -> _bridge_worker_events()   relays events into a queue
+                  |-- stream=true  -> forwarded as SSE chunks
+                  +-- stream=false -> drained, then answered as one JSON body
+```
+
+That is why the resident memory is one copy and not two, and why
+`POST /v1/unload` simply shuts the worker down (the next request respawns it
+lazily).
+
 ## Development
 
 ```bash

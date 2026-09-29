@@ -20,10 +20,10 @@ help:  ## Show available targets
 # ── Quality ──────────────────────────────────────────────────────────────────
 
 check: smoke  ## Lint + format-check + type-check + tests (also run by the global pre-commit gate, see k-git)
-	@$(UV) run ruff check $(PKG_DIR)
-	@$(UV) run ruff format --check $(PKG_DIR)
+	@ruff check $(PKG_DIR)
+	@ruff format --check $(PKG_DIR)
 	@$(PYTHON) -m py_compile $(PY_FILES)
-	@$(UV) run pyright $(PKG_DIR)
+	@pyright --pythonpath .venv/bin/python $(PKG_DIR)
 	@$(UV) run pytest -q
 
 smoke:  ## Smoke test — adjust to a real CLI/import check for this project
@@ -33,8 +33,7 @@ smoke:  ## Smoke test — adjust to a real CLI/import check for this project
 # ── Install / Uninstall (uv tool) ────────────────────────────────────────────
 
 install:  ## Install via uv tool (non-editable)
-	@printf '%s\n' 'transformers>=5.10.0,<5.11' > /tmp/openvino-uv-overrides.txt
-	@$(UV) tool install . --force --overrides /tmp/openvino-uv-overrides.txt
+	@$(UV) tool install . --force
 	@mkdir -p ~/.config/systemd/user
 	@ln -sf $(PWD)/openvino.service ~/.config/systemd/user/openvino.service
 	@systemctl --user daemon-reload
@@ -42,8 +41,7 @@ install:  ## Install via uv tool (non-editable)
 	@echo "✅ $(PKG_NAME) installed + service @ ~/.config/systemd/user/openvino.service"
 
 link:  ## Install editable (dev) — CLI always uses the current checkout
-	@printf '%s\n' 'transformers>=5.10.0,<5.11' > /tmp/openvino-uv-overrides.txt
-	@$(UV) tool install --editable . --force --overrides /tmp/openvino-uv-overrides.txt
+	@$(UV) tool install --editable . --force
 	@mkdir -p ~/.config/systemd/user
 	@ln -sf $(PWD)/openvino.service ~/.config/systemd/user/openvino.service
 	@systemctl --user daemon-reload

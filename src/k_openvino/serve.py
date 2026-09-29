@@ -36,7 +36,6 @@ logging.basicConfig(level=CONFIG.log_level)
 logger = logging.getLogger("k_openvino")
 
 app = FastAPI(title="openvino-serve")
-_current: dict[str, object] = {"name": None, "pipe": None, "tok": None}
 _tokenizers: dict[str, object] = {}
 # Device actually used per model once the pipeline is built. The GPU -> CPU
 # fallback is otherwise silent, which made "is this running on the iGPU or
@@ -56,6 +55,202 @@ class _StreamWorkerState:
 
 
 _stream_worker: _StreamWorkerState | None = None
+
+
+@dataclass
+class _WorkerRun:
+    """One in-flight generation driven through the worker subprocess.
+
+    Both response shapes are built from the SAME run: the streamer consumes
+    `events` incrementally, the non-streaming handler waits on `done` and reads
+    `result`. That is what keeps the model loaded exactly once, in the worker.
+
+    Attributes:
+        state: Worker holding the model for this run.
+        events: Parsed events (content / reasoning / tool_call), None terminated.
+        done: Set once `result` is final. Always set by the bridge.
+        result: Terminal payload: completion, finish_reason, cancelled, error,
+            prefill_ms, total_ms, completion_tokens, tokens_per_s.
+    """
+
+    state: _StreamWorkerState
+    events: queue.Queue
+    done: threading.Event
+    result: dict
+
+
+def _bridge_worker_events(
+    run: _WorkerRun, model: str, on_event: queue.Queue | None = None
+) -> None:
+    """Relay worker messages into a `_WorkerRun` from a background thread.
+
+    Runs until the worker sends `done`/`error`, or is found dead. The worker
+    dying without a terminal message used to spin this loop forever, leaving
+    `_gen_lock` held and every later request starved with a permanent 429; a dead
+    worker is now a first-class outcome.
+    """
+    state = run.state
+    result = run.result
+    done = run.done
+    sink = on_event or run.events
+    try:
+        while True:
+            try:
+                msg = state.event_q.get(timeout=0.1)
+            except queue.Empty:
+                if done.is_set():
+                    break
+                if not state.process.is_alive():
+                    # None while the process is still being reaped; a negative
+                    # value means it was killed by a signal (-15 = SIGTERM).
+                    exitcode = getattr(state.process, "exitcode", None)
+                    if state.cancel_event.is_set():
+                        result["cancelled"] = True
+                        logger.info(
+                            "Stream worker exited after cancel: model=%s", model
+                        )
+                    else:
+                        result["error"] = {
+                            "message": (
+                                "stream worker process exited unexpectedly without "
+                                "sending a result (likely out of memory or a hard "
+                                "crash); no partial output is available"
+                            ),
+                            "code": "WorkerDied",
+                        }
+                        # SIGTERM is what systemd sends on an orderly stop, so it is
+                        # expected noise; SIGKILL is the OOM killer or a forced
+                        # teardown and must stay loud.
+                        if exitcode == -15:
+                            logger.warning(
+                                "Stream worker stopped on SIGTERM (orderly "
+                                "shutdown): model=%s",
+                                model,
+                            )
+                        else:
+                            logger.error(
+                                "Stream worker died without result: model=%s exitcode=%s",
+                                model,
+                                exitcode,
+                            )
+                    done.set()
+                    break
+                continue
+            kind = msg.get("kind")
+            if kind == "event":
+                sink.put(msg["event"])
+                continue
+            if kind == "error":
+                result["error"] = msg
+                done.set()
+                break
+            if kind == "done":
+                result.update(msg)
+                done.set()
+                break
+    finally:
+        if not done.is_set():
+            # The bridge itself failed: never leave a waiter with nothing.
+            result["error"] = result.get("error") or {
+                "message": "internal error while relaying the worker stream",
+                "code": "BridgeFailure",
+            }
+        done.set()
+        sink.put(None)
+        try:
+            _gen_lock.release()
+        except RuntimeError:
+            pass
+
+
+async def _start_worker_run(
+    req: Request,
+    *,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+    images: list | None,
+) -> _WorkerRun | None:
+    """Acquire the generation lock and start one worker generation.
+
+    Returns None when another generation already holds the lock, so the caller
+    can answer 429. The parent process NEVER builds a pipeline itself: the worker
+    owns the model, so only one copy exists in RAM.
+
+    Args:
+        req: Incoming request, watched for client disconnects.
+        model: Model name to serve.
+        prompt: Fully rendered chat prompt.
+        max_tokens: Response token budget.
+        temperature: Sampling temperature (0 disables sampling).
+        images: NHWC uint8 arrays to attach, or None for text-only.
+
+    Returns:
+        A live `_WorkerRun`, or None if the server is already generating.
+
+    Examples:
+        >>> run = await _start_worker_run(req, model="qwen3-0.6b", prompt="hi",
+        ...                               max_tokens=16, temperature=0.0, images=None)
+        >>> run.result["finish_reason"]          # once run.done is set
+        'stop'
+    """
+    if not _gen_lock.acquire(blocking=False):
+        return None
+    state = await asyncio.to_thread(_ensure_stream_worker, model)
+    state.cancel_event.clear()
+    run = _WorkerRun(
+        state=state,
+        events=queue.Queue(),
+        done=threading.Event(),
+        result={
+            "completion": "",
+            "finish_reason": "stop",
+            "cancelled": False,
+            "error": None,
+        },
+    )
+    state.cmd_q.put(
+        {
+            "kind": "generate",
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            # Picklable numpy arrays (reconstructed as ov.Tensor in the worker)
+            "images": images,
+        }
+    )
+    threading.Thread(
+        target=_bridge_worker_events, args=(run, model), daemon=True
+    ).start()
+    asyncio.create_task(_watch_disconnect(req, state, run.done))
+    return run
+
+
+def _metrics_from_result(result: dict, model: str) -> dict:
+    """Build the `metrics` block shared by both response shapes.
+
+    Args:
+        result: Terminal payload from the worker (or the bridge).
+        model: Model name, used to report the device it runs on.
+
+    Returns:
+        `device`, `prefill_ms`, `total_ms`, `completion_tokens`, `tokens_per_s`.
+
+    Examples:
+        >>> _metrics_from_result({"prefill_ms": 12, "tokens_per_s": 8.0}, "m")["prefill_ms"]
+        12
+
+        >>> _metrics_from_result({}, "m")["device"] in ("GPU", "CPU", "AUTO")
+        True
+    """
+    return {
+        "device": _effective_device(model),
+        "prefill_ms": result.get("prefill_ms"),
+        "total_ms": result.get("total_ms"),
+        "completion_tokens": result.get("completion_tokens"),
+        "tokens_per_s": result.get("tokens_per_s"),
+    }
 
 
 @app.exception_handler(Exception)
@@ -300,37 +495,6 @@ def _extract_images(messages: list[dict]) -> list[np.ndarray]:
             if arr is not None:
                 images.append(arr)
     return images
-
-
-def _result_text(result: object) -> str:
-    """Normalize OpenVINO GenAI generate() output across LLM and VLM result types.
-
-    ``LLMPipeline.generate()`` returns a ``DecodedResults`` with a ``texts``
-    attribute; ``VLMPipeline.generate()`` returns a ``VLMDecodedResults`` with
-    either ``texts`` or ``text``.  This function extracts the first text string
-    from whichever format is present.
-
-    Args:
-        result: Raw return value from ``LLMPipeline.generate()`` or
-            ``VLMPipeline.generate()``.
-
-    Returns:
-        The generated text string, or ``str(result)`` as last resort.
-
-    Examples:
-        >>> _result_text(type("R", (), {"texts": ["hello"]})())
-        'hello'
-
-        >>> _result_text(type("R", (), {"text": "world"})())
-        'world'
-    """
-    if hasattr(result, "texts"):
-        texts = getattr(result, "texts", [])  # type: ignore[arg-type]
-        if texts:
-            return str(texts[0])
-    if hasattr(result, "text"):
-        return str(getattr(result, "text", ""))  # type: ignore[arg-type]
-    return str(result)
 
 
 def _ir_kind(model_dir: Path) -> str:
@@ -811,10 +975,39 @@ def _ensure_stream_worker(name: str) -> _StreamWorkerState:
 
 
 def _loaded_model_name() -> str | None:
-    state = _stream_worker
-    if state is not None and state.process.is_alive():
-        return state.model
-    return _current["name"] if isinstance(_current["name"], str) else None
+    """Name of the model currently resident in the worker, or None.
+
+    The worker subprocess is the ONLY owner of a model, so this is the single
+    place that can answer "what is loaded right now". Before, a second copy could
+    live in the parent process, which made the answer ambiguous and doubled the
+    memory footprint.
+
+    Returns:
+        The model name held by a live worker, else None.
+
+    Examples:
+        >>> _loaded_model_name()          # nothing generated yet
+        None
+
+        >>> _loaded_model_name()          # after a gemma request
+        'gemma-4-12b-it'
+    """
+    with _stream_worker_lock:
+        state = _stream_worker
+        if state is not None and state.process.is_alive():
+            return state.model
+        return None
+
+
+def _shutdown_stream_worker() -> None:
+    """Shut the worker subprocess down, taking the worker lock first.
+
+    `_shutdown_stream_worker_locked` requires the lock to be held; this wrapper
+    is the entry point for callers outside the worker-management code, so an
+    explicit unload cannot race with a concurrent worker spawn.
+    """
+    with _stream_worker_lock:
+        _shutdown_stream_worker_locked()
 
 
 async def _watch_disconnect(
@@ -981,18 +1174,6 @@ def _effective_device(name: str) -> str:
     return os.environ.get("OPENVINO_DEVICE", "GPU")
 
 
-def _load(name: str):
-    if _current["name"] == name and _current["pipe"] is not None:
-        return _current["pipe"], _current["tok"]  # type: ignore[return-value]
-    ir = _model_ir(name)
-    pipe = _build_pipeline(name, ir)
-    tok = _get_tokenizer(name)
-    _current["name"] = name
-    _current["pipe"] = pipe
-    _current["tok"] = tok
-    return pipe, tok
-
-
 @app.get("/health")
 def health():
     models = _discover_models()
@@ -1115,10 +1296,9 @@ async def unload(req: Request):
             content={"error": f"model {requested} not loaded, currently {loaded}"},
         )
     unloaded = loaded
-    await asyncio.to_thread(_shutdown_stream_worker_locked)
-    _current["name"] = None
-    _current["pipe"] = None
-    _current["tok"] = None
+    # The worker is the only owner of a model, so unloading means shutting the
+    # worker down (the next request lazily respawns it).
+    await asyncio.to_thread(_shutdown_stream_worker)
     await asyncio.to_thread(gc.collect)
     return {"status": "ok", "unloaded": unloaded}
 
@@ -1208,52 +1388,41 @@ async def chat(req: Request):
         )
     # Leave room for the response instead of letting the engine truncate silently.
     max_tokens = max(1, min(max_tokens, context_limit - prompt_tokens))
-    config = openvino_genai.GenerationConfig()
-    config.max_new_tokens = max_tokens
-    config.do_sample = temperature > 0
-    if config.do_sample:
-        config.temperature = temperature
-    if not stream:
-        pipe, tok = await asyncio.to_thread(_load, model)  # type: ignore[assignment]
-        # Non-blocking lock acquire + generate() offloaded to a thread — a blocking
-        # call directly inside this `async def` would freeze the ENTIRE single-worker
-        # event loop (all routes, including /health) for the whole generation duration.
-        acquired = _gen_lock.acquire(blocking=False)
-        if not acquired:
-            return JSONResponse(
-                status_code=429,
-                content={"error": "model busy — try again momentarily", "model": model},
-            )
-        # A timing-only streamer: this response needs no chunks, but it does need
-        # to know WHEN the first token arrived. Without that, the reported rate
-        # would silently fold prefill (model load + prompt) into decode speed.
-        timing: dict[str, float] = {
-            "started_at": time.monotonic(),
-            "first_token_at": 0.0,
-        }
-
-        def _first_token_probe(subword: str, *, _timing=timing):
-            if not _timing["first_token_at"]:
-                _timing["first_token_at"] = time.monotonic()
-            return openvino_genai.StreamingStatus.RUNNING
-
-        try:
-            result = await asyncio.to_thread(
-                _generate,
-                pipe,
-                prompt,
-                config,
-                images=images or None,
-                streamer=_first_token_probe,
-            )
-        finally:
-            _gen_lock.release()
-        gen_finished_at = time.monotonic()
-        gen_total_ms = round((gen_finished_at - timing["started_at"]) * 1000)
-        decode_seconds = max(
-            gen_finished_at - (timing["first_token_at"] or gen_finished_at), 1e-6
+    # The worker builds its own GenerationConfig from (max_tokens, temperature).
+    # ONE owner for the model: the streaming and the non-streaming response are
+    # both driven by the same worker run, so the parent never holds a pipeline.
+    run = await _start_worker_run(
+        req,
+        model=model,
+        prompt=prompt,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        images=images or None,
+    )
+    if run is None:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "model busy — try again momentarily", "model": model},
         )
-        text = _result_text(result)
+    if not stream:
+        # Same worker run as the streaming path, drained instead of forwarded.
+        # `done` is always set by the bridge (or by the disconnect watcher), so
+        # this cannot wait forever on a worker that died.
+        await asyncio.to_thread(run.done.wait)
+        if run.result["error"]:
+            raw = run.result["error"]
+            detail = raw if isinstance(raw, dict) else {"message": str(raw)}
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "type": detail.get("code", "generation_error"),
+                        "message": detail.get("message", "generation failed"),
+                        "model": model,
+                    }
+                },
+            )
+        text = str(run.result["completion"])
         parsed = await asyncio.to_thread(_parse_full, text)
         # Real usage for opencode's 490.9K (47%) · $59.11 display — was 0 (vide)
         prompt_tokens = await asyncio.to_thread(_token_count, tok, prompt)
@@ -1295,131 +1464,19 @@ async def chat(req: Request):
             },
             # Execution facts instead of guesswork: which device really served the
             # request, the prompt prefill time (generate start -> first token), and
-            # the decode rate. Model LOAD time is not in here: while the worker is
-            # loading, the client sees `: keepalive` SSE comments instead. A silent
-            # GPU -> CPU fallback or a pathological prompt shows up here.
-            "metrics": {
-                "device": _effective_device(model),
-                "prefill_ms": round(
-                    (
-                        (timing["first_token_at"] or gen_finished_at)
-                        - timing["started_at"]
-                    )
-                    * 1000
-                ),
-                "total_ms": gen_total_ms,
-                "completion_tokens": completion_tokens,
-                "tokens_per_s": round(completion_tokens / decode_seconds, 2),
-            },
+            # the decode rate. Model LOAD time is not in here: the worker reports it
+            # separately. A silent GPU -> CPU fallback shows up here.
+            "metrics": _metrics_from_result(run.result, model),
         }
-    # Streaming uses a dedicated worker subprocess per active model. Level 1:
-    # client disconnect sets a shared cancel event so the worker returns
+    # Streaming reuses the run started above (same worker, same lock): client
+    # disconnect sets a shared cancel event so the worker returns
     # `StreamingStatus.CANCEL` on the next chunk and releases the lock quickly.
-    # Level 2: if disconnect happens during prefill (before the first chunk,
-    # when no streamer callback can run yet), the parent kills the worker
-    # subprocess after a short grace period and lazily respawns it on the next
-    # request — no whole-server restart, no permanently stuck `model busy`.
-    acquired = _gen_lock.acquire(blocking=False)
-    if not acquired:
-        return JSONResponse(
-            status_code=429,
-            content={"error": "model busy — try again momentarily", "model": model},
-        )
-    state = await asyncio.to_thread(_ensure_stream_worker, model)
-    state.cancel_event.clear()
-    q: queue.Queue[dict | None] = queue.Queue()
+    # If disconnect happens during prefill (before the first chunk, when no
+    # streamer callback can run yet), the parent kills the worker subprocess after
+    # a short grace period and lazily respawns it on the next request.
+    q = run.events
     response_id = "chatcmpl-openvino"
     created = int(time.time())
-    worker_done = threading.Event()
-    worker_result: dict[str, object] = {
-        "completion": "",
-        "finish_reason": "stop",
-        "cancelled": False,
-        "error": None,
-    }
-    state.cmd_q.put(
-        {
-            "kind": "generate",
-            "prompt": prompt,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            # Picklable numpy arrays (reconstructed as ov.Tensor in the worker)
-            "images": images,
-        }
-    )
-
-    def bridge():
-        try:
-            while True:
-                try:
-                    msg = state.event_q.get(timeout=0.1)
-                except queue.Empty:
-                    if worker_done.is_set():
-                        break
-                    # A dead worker is otherwise invisible: without this check the
-                    # loop spins forever, `worker_done` is never set, `_gen_lock`
-                    # is never released, and every later request gets a permanent
-                    # 429 while the client waits on an open stream that will never
-                    # send anything. Treat "worker gone" as a first-class outcome.
-                    if not state.process.is_alive():
-                        # None while the process is still being reaped; a negative
-                        # value means it was killed by a signal (-15 = SIGTERM).
-                        exitcode = getattr(state.process, "exitcode", None)
-                        if state.cancel_event.is_set():
-                            worker_result["cancelled"] = True
-                            logger.info(
-                                "Stream worker exited after cancel: model=%s", model
-                            )
-                        else:
-                            worker_result["error"] = {
-                                "message": (
-                                    "stream worker process exited unexpectedly "
-                                    "without sending a result (likely out of "
-                                    "memory or a hard crash); no partial output "
-                                    "is available"
-                                ),
-                                "code": "WorkerDied",
-                            }
-                            # SIGTERM is what systemd sends on an orderly stop, so it
-                            # is expected noise; SIGKILL is the OOM killer or a
-                            # forced teardown and must stay loud.
-                            if exitcode == -15:
-                                logger.warning(
-                                    "Stream worker stopped on SIGTERM (orderly "
-                                    "shutdown): model=%s",
-                                    model,
-                                )
-                            else:
-                                logger.error(
-                                    "Stream worker died without result: model=%s "
-                                    "exitcode=%s",
-                                    model,
-                                    exitcode,
-                                )
-                        worker_done.set()
-                        break
-                    continue
-                kind = msg.get("kind")
-                if kind == "event":
-                    q.put(msg["event"])
-                    continue
-                if kind == "error":
-                    worker_result["error"] = msg
-                    worker_done.set()
-                    break
-                if kind == "done":
-                    worker_result.update(msg)
-                    worker_done.set()
-                    break
-        finally:
-            q.put(None)
-            try:
-                _gen_lock.release()
-            except RuntimeError:
-                pass
-
-    threading.Thread(target=bridge, daemon=True).start()
-    asyncio.create_task(_watch_disconnect(req, state, worker_done))
 
     def gen():
         tool_call_seen = False
@@ -1507,8 +1564,8 @@ async def chat(req: Request):
                 )
                 + "\n\n"
             )
-        if worker_result["error"] and not content_seen and not tool_call_seen:
-            err = worker_result["error"]  # type: ignore[assignment]
+        if run.result["error"] and not content_seen and not tool_call_seen:
+            err = run.result["error"]
             yield (
                 "data: "
                 + json.dumps(
@@ -1535,12 +1592,11 @@ async def chat(req: Request):
                 + "\n\n"
             )
             content_seen = True
-        completion = str(worker_result["completion"])
+        completion = str(run.result["completion"])
         prompt_tokens = _token_count(tok, prompt)
         completion_tokens = _token_count(tok, completion)
         final_finish_reason = str(
-            worker_result["finish_reason"]
-            or ("tool_calls" if tool_call_seen else "stop")
+            run.result["finish_reason"] or ("tool_calls" if tool_call_seen else "stop")
         )
         yield (
             "data: "
@@ -1582,10 +1638,10 @@ async def chat(req: Request):
                     # is not counted here — this request's keepalives cover it.
                     "metrics": {
                         "device": _effective_device(model),
-                        "prefill_ms": worker_result.get("prefill_ms"),
-                        "total_ms": worker_result.get("total_ms"),
-                        "completion_tokens": worker_result.get("completion_tokens"),
-                        "tokens_per_s": worker_result.get("tokens_per_s"),
+                        "prefill_ms": run.result.get("prefill_ms"),
+                        "total_ms": run.result.get("total_ms"),
+                        "completion_tokens": run.result.get("completion_tokens"),
+                        "tokens_per_s": run.result.get("tokens_per_s"),
                     },
                 }
             )

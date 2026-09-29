@@ -24,14 +24,6 @@ class FakeTokenizer:
         return list(range(len(text)))
 
 
-class FakePipeline:
-    def generate(self, prompt, config, streamer=None):
-        assert prompt == "prompt"
-        assert streamer is not None
-        streamer("hello")
-        streamer(" world")
-
-
 class FakeAliveProcess:
     def __init__(self, *, alive=True, exitcode=None):
         self._alive = alive
@@ -190,27 +182,36 @@ def test_stream_parser_tool_call_split_across_feeds():
     assert tool_events[0]["name"] == "bash"
 
 
-class _ReasoningOnlyResult:
-    text = "<think>I thought about it but never concluded anything concrete.</think>"
-
-
-class ReasoningOnlyPipeline:
-    def generate(self, prompt, config, streamer=None):
-        return _ReasoningOnlyResult()
-
-
 @pytest.mark.asyncio
 async def test_reasoning_only_response_falls_back_to_content(monkeypatch):
     """Regression test for opencode issue #37073 pattern: a turn that puts
     everything in reasoning_content and leaves content empty must never
-    vanish from the client — content falls back to the reasoning text."""
+    vanish from the client, content falls back to the reasoning text.
+
+    The non-streaming path now consumes the SAME worker run as the streaming
+    path, so the worker (not a parent-side pipeline) is what gets faked.
+    """
     tokenizer = FakeTokenizer()
     monkeypatch.setattr(
         serve, "_discover_models", lambda: {"qwen3-4b": {"ir": "unused"}}
     )
     monkeypatch.setattr(serve, "_get_tokenizer", lambda model: tokenizer)
     monkeypatch.setattr(
-        serve, "_load", lambda model: (ReasoningOnlyPipeline(), tokenizer)
+        serve,
+        "_ensure_stream_worker",
+        lambda model: make_fake_stream_worker(
+            [
+                {
+                    "kind": "done",
+                    "completion": (
+                        "<think>I thought about it but never concluded "
+                        "anything concrete.</think>"
+                    ),
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                },
+            ]
+        ),
     )
 
     transport = httpx.ASGITransport(app=serve.app)
@@ -476,6 +477,63 @@ async def test_dead_worker_surfaces_error_instead_of_hanging(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_non_streaming_never_builds_a_pipeline_in_the_parent(monkeypatch):
+    """Single-owner guard: the model lives ONLY in the worker subprocess.
+
+    Both response shapes are driven by the same worker run, so `_build_pipeline`
+    must never execute inside the server process. Previously the non-streaming
+    path called `_load` and built a second pipeline in the parent, which doubled
+    the resident memory (a 26G peak for a ~10G model on a 30G machine).
+    """
+    tokenizer = FakeTokenizer()
+    monkeypatch.setattr(
+        serve, "_discover_models", lambda: {"qwen3-4b": {"ir": "unused"}}
+    )
+    monkeypatch.setattr(serve, "_get_tokenizer", lambda model: tokenizer)
+    monkeypatch.setattr(
+        serve,
+        "_ensure_stream_worker",
+        lambda model: make_fake_stream_worker(
+            [
+                {
+                    "kind": "done",
+                    "completion": "hello",
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "prefill_ms": 11,
+                    "total_ms": 22,
+                    "completion_tokens": 2,
+                    "tokens_per_s": 3.5,
+                },
+            ]
+        ),
+    )
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("the parent process must never build a pipeline")
+
+    monkeypatch.setattr(serve, "_build_pipeline", _forbidden)
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen3-4b",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": False,
+            },
+        )
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["choices"][0]["message"]["content"] == "hello"
+    # Metrics come from the worker now, not from parent-side timing probes.
+    assert body["metrics"]["prefill_ms"] == 11
+    assert body["metrics"]["tokens_per_s"] == 3.5
+
+
+@pytest.mark.asyncio
 async def test_stream_emits_metrics_block(monkeypatch):
     """Device and timing facts travel with the stream so a client is never blind."""
     tokenizer = FakeTokenizer()
@@ -523,3 +581,54 @@ async def test_stream_emits_metrics_block(monkeypatch):
     assert metrics["device"] == "GPU"
     assert metrics["prefill_ms"] == 123
     assert metrics["tokens_per_s"] == 12.5
+
+
+# ---------------------------------------------------------------------------
+# /v1/unload now pilots the worker (it owns the only model copy)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unload_shuts_the_worker_down(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(serve, "_loaded_model_name", lambda: "qwen3-4b")
+    monkeypatch.setattr(
+        serve, "_shutdown_stream_worker", lambda: calls.append("shutdown")
+    )
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/v1/unload", json={})
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "unloaded": "qwen3-4b"}
+    assert calls == ["shutdown"]
+
+
+@pytest.mark.asyncio
+async def test_unload_rejects_a_model_that_is_not_loaded(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(serve, "_loaded_model_name", lambda: "qwen3-4b")
+    monkeypatch.setattr(
+        serve, "_shutdown_stream_worker", lambda: calls.append("shutdown")
+    )
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/v1/unload", json={"model": "gemma-4-12b-it"})
+
+    assert response.status_code == 404
+    # A mismatch must never tear anything down.
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_unload_is_a_noop_when_nothing_is_loaded(monkeypatch):
+    monkeypatch.setattr(serve, "_loaded_model_name", lambda: None)
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/v1/unload", json={})
+
+    assert response.status_code == 200
+    assert response.json()["unloaded"] is None
