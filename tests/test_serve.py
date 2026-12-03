@@ -9,19 +9,47 @@ import pytest
 from k_openvino import serve
 
 
+class FakeTensor:
+    """Minimal stand-in for an OpenVINO tensor: serve reads ``.data``."""
+
+    def __init__(self, data):
+        self.data = data
+
+
+class FakeTokenizedInputs:
+    """`openvino_genai.TokenizedInputs` exposes ``input_ids`` as a tensor.
+
+    ``serve._token_count`` must read ``input_ids.data``: on the real engine,
+    ``numpy.asarray()`` on the tensor object itself yields a 0-d object array of
+    size 1, which would disable the 413 guard while looking healthy.
+    """
+
+    def __init__(self, ids):
+        self.input_ids = FakeTensor(ids)
+
+
 class FakeTokenizer:
+    # The real `openvino_genai.Tokenizer` exposes its chat template as a string
+    # property, and serve reads it to decide whether the template understands
+    # `enable_thinking`. A fake without it would silently test the wrong branch.
+    chat_template = "{% if enable_thinking %}...{% endif %}"
+
     def apply_chat_template(
-        self, messages, *, tools=None, tokenize, add_generation_prompt, enable_thinking
+        self,
+        messages,
+        *,
+        add_generation_prompt,
+        tools=None,
+        extra_context=None,
     ):
         assert messages == [{"role": "user", "content": "Hi"}]
         assert tools is None
-        assert not tokenize
         assert add_generation_prompt
-        assert enable_thinking is True
+        assert extra_context == {"enable_thinking": True}
         return "prompt"
 
     def encode(self, text):
-        return list(range(len(text)))
+        return FakeTokenizedInputs(list(range(len(text))))
 
 
 class FakeAliveProcess:
@@ -182,11 +210,82 @@ def test_stream_parser_tool_call_split_across_feeds():
     assert tool_events[0]["name"] == "bash"
 
 
+def test_stream_parser_gemma_call_and_thinking():
+    """Verify Gemma 4 syntax: thought channel and call:name{args} are properly parsed."""
+    parser = serve._StreamParser()
+    chunks = [
+        "thought\nThinking Process:\n",
+        "1. Need to call tool.\n",
+        "8. Final Action: call:exa{",
+        'command: "exa answer \\"Arsène Tchema\\""',
+        "}",
+    ]
+    events = []
+    for chunk in chunks:
+        events.extend(parser.feed(chunk))
+    events.extend(parser.finalize())
+    reasoning = [e for e in events if e["type"] == "reasoning"]
+    tool_calls = [e for e in events if e["type"] == "tool_call"]
+    assert len(reasoning) >= 1
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["name"] == "exa"
+    assert tool_calls[0]["arguments"] == {"command": 'exa answer "Arsène Tchema"'}
+    joined = "".join(e["text"] for e in reasoning)
+    assert "thinking process" not in joined.lower()
+    assert joined.startswith("1. Need to call tool.")
+
+
+def test_thinking_header_stripper_is_prefix_safe():
+    """The marker is spread over several tokens: no prefix of it may be reported
+    as emittable before we know which marker form it is (the old eager flush
+    leaked `Thinking` then ` Process:` into the reasoning)."""
+    emitted = ""
+    buf = ""
+    for ch in "thought\nThinking Process:\n\n1. Analyze":
+        buf += ch
+        remaining, decided = serve._strip_leading_thinking_header(buf)
+        if decided:
+            emitted += remaining
+            buf = ""
+    assert emitted == "1. Analyze"
+    assert serve._strip_leading_thinking_header("thought") == ("", False)
+    assert serve._strip_leading_thinking_header("thought\nThinking") == ("", False)
+
+
+def test_thinking_header_stripper_forms():
+    cases = {
+        "thought\nThinking Process:\n\n1. x": "1. x",
+        "thought\nThinking Process:\n1. x": "1. x",
+        "thought\nHere we go": "Here we go",
+        "Thinking Process:\nthe rest": "the rest",
+    }
+    for given, expected in cases.items():
+        assert serve._strip_leading_thinking_header(given) == (expected, True)
+    # Ambiguous prefixes stay buffered: "thought\n" could still become
+    # "thought\nThinking Process:", so it must never be emitted yet.
+    assert serve._strip_leading_thinking_header("thought") == ("", False)
+    assert serve._strip_leading_thinking_header("thought\n") == ("", False)
+    assert serve._strip_leading_thinking_header("hello") == ("hello", True)
+
+
+def test_bare_thought_header_is_consumed_not_emitted():
+    """A bare `thought` marker opening a block must disappear from the
+    reasoning, and the block must stream before the stream ends."""
+    parser = serve._StreamParser()
+    events = []
+    for chunk in ["thought", "\n", "Thinking", " Process", ":\n", "real reasoning"]:
+        events.extend(parser.feed(chunk))
+    events.extend(parser.finalize())
+    reasoning = "".join(e["text"] for e in events if e["type"] == "reasoning")
+    assert reasoning == "real reasoning"
+
+
 @pytest.mark.asyncio
-async def test_reasoning_only_response_falls_back_to_content(monkeypatch):
-    """Regression test for opencode issue #37073 pattern: a turn that puts
-    everything in reasoning_content and leaves content empty must never
-    vanish from the client, content falls back to the reasoning text.
+async def test_reasoning_only_response_does_not_duplicate_into_content(monkeypatch):
+    """A turn that thinks and never answers must NOT replay its reasoning as
+    the final answer: `content` stays empty (non-null), reasoning stays in
+    `reasoning_content`. Replaying it is what made the thinking show up twice,
+    the second time as the answer, in OpenCode.
 
     The non-streaming path now consumes the SAME worker run as the streaming
     path, so the worker (not a parent-side pipeline) is what gets faked.
@@ -230,8 +329,8 @@ async def test_reasoning_only_response_falls_back_to_content(monkeypatch):
     assert message["reasoning_content"] == (
         "I thought about it but never concluded anything concrete."
     )
-    assert message["content"]
-    assert message["content"] == message["reasoning_content"]
+    assert message["content"] == ""
+    assert message["content"] != message["reasoning_content"]
 
 
 @pytest.mark.asyncio
@@ -393,13 +492,17 @@ def test_discover_models_applies_per_model_override(monkeypatch, tmp_path):
 
     # Untouched model: global defaults still apply (min of declared and cap).
     assert models["untouched"]["context_length"] == serve.CONFIG.max_context
-    assert models["untouched"]["max_output_tokens"] == serve.CONFIG.default_output_tokens
+    assert (
+        models["untouched"]["max_output_tokens"] == serve.CONFIG.default_output_tokens
+    )
     assert models["untouched"]["overrides"] == {}
 
 
 def test_override_cannot_exceed_what_the_model_declares(monkeypatch, tmp_path):
     """An override may lower the context, never inflate it past the model's own."""
-    _write_fake_model(tmp_path, "small", declared_ctx=2048, override={"max_context": 999999})
+    _write_fake_model(
+        tmp_path, "small", declared_ctx=2048, override={"max_context": 999999}
+    )
     monkeypatch.setattr(serve, "MODELS_DIR", tmp_path)
     assert serve._discover_models()["small"]["context_length"] == 2048
 
@@ -531,6 +634,224 @@ async def test_non_streaming_never_builds_a_pipeline_in_the_parent(monkeypatch):
     # Metrics come from the worker now, not from parent-side timing probes.
     assert body["metrics"]["prefill_ms"] == 11
     assert body["metrics"]["tokens_per_s"] == 3.5
+
+
+@pytest.mark.asyncio
+async def test_unsupported_modality_is_refused_not_dropped(monkeypatch):
+    """A part we cannot deliver must produce an explicit 400, never a silent drop.
+
+    Measured live before this rule: a video and an audio part were discarded, the
+    prompt carried only the text (20 and 22 tokens) and the model answered that it
+    had received nothing, so the caller had no way to know.
+    """
+    tokenizer = FakeTokenizer()
+    monkeypatch.setattr(
+        serve,
+        "_discover_models",
+        lambda: {"qwen3-4b": {"ir": "unused", "kind": "llm"}},
+    )
+    monkeypatch.setattr(serve, "_get_tokenizer", lambda model: tokenizer)
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen3-4b",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "what is this?"},
+                            {
+                                "type": "video_url",
+                                "video_url": {"url": "file:///a.mp4"},
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "unsupported_modality"
+    assert error["unsupported_parts"] == ["video_url"]
+    assert error["unsupported_families"] == ["video"]
+    assert error["supported_media"] == []
+    assert "refused rather than silently stripped" in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_image_on_a_text_only_model_is_refused(monkeypatch):
+    tokenizer = FakeTokenizer()
+    monkeypatch.setattr(
+        serve,
+        "_discover_models",
+        lambda: {"qwen3-4b": {"ir": "unused", "kind": "llm"}},
+    )
+    monkeypatch.setattr(serve, "_get_tokenizer", lambda model: tokenizer)
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen3-4b",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "file:///a.png"},
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["unsupported_parts"] == ["image_url"]
+
+
+@pytest.mark.asyncio
+async def test_stalled_worker_is_released_and_reported(monkeypatch):
+    """A worker ALIVE but stuck must not hold the generation lock forever.
+
+    Live symptom before this rule: the worker never returned from the device call,
+    the bridge spun on an empty queue, the lock stayed held, and the server went
+    mute (even a tiny control request expired instead of answering 429).
+    """
+    dataclasses_import = __import__("dataclasses")
+    fast = dataclasses_import.replace(serve.CONFIG, worker_stall_seconds=0.3)
+    monkeypatch.setattr(serve, "CONFIG", fast)
+
+    tokenizer = FakeTokenizer()
+    monkeypatch.setattr(
+        serve, "_discover_models", lambda: {"qwen3-4b": {"ir": "unused"}}
+    )
+    monkeypatch.setattr(serve, "_get_tokenizer", lambda model: tokenizer)
+    # alive=True and no messages: alive, silent, never terminal.
+    monkeypatch.setattr(
+        serve,
+        "_ensure_stream_worker",
+        lambda model: make_fake_stream_worker([], alive=True),
+    )
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", timeout=30
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen3-4b",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": False,
+            },
+        )
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["type"] == "WorkerStalled"
+    assert "no progress" in error["message"]
+    # The decisive part: the lock must be free again, not held by the stalled run.
+    assert serve._gen_lock.acquire(blocking=False) is True
+    serve._gen_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_empty_completion_is_an_error_not_an_empty_answer(monkeypatch):
+    """A 0-token completion must be reported, never returned as a success.
+
+    Measured on this setup: some requests finish with zero tokens after a ~2s
+    prefill, and returning that silently is what makes a caller conclude the
+    model is broken instead of being told what happened.
+    """
+    tokenizer = FakeTokenizer()
+    monkeypatch.setattr(
+        serve, "_discover_models", lambda: {"qwen3-4b": {"ir": "unused"}}
+    )
+    monkeypatch.setattr(serve, "_get_tokenizer", lambda model: tokenizer)
+    monkeypatch.setattr(
+        serve,
+        "_ensure_stream_worker",
+        lambda model: make_fake_stream_worker(
+            [
+                {
+                    "kind": "done",
+                    "completion": "",
+                    "finish_reason": "stop",
+                    "cancelled": False,
+                    "completion_tokens": 0,
+                    "prefill_ms": 2000,
+                }
+            ]
+        ),
+    )
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen3-4b",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": False,
+            },
+        )
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["type"] == "empty_completion"
+    assert "generated nothing" in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_unloadable_image_is_refused(monkeypatch):
+    """An image that cannot be loaded must fail loudly.
+
+    The chat template emits one `<|image|>` marker per image part and GenAI binds
+    those markers to tensors by position, so silently dropping an image leaves an
+    orphan marker and shifts the binding of every image after it.
+    """
+    tokenizer = FakeTokenizer()
+    monkeypatch.setattr(
+        serve,
+        "_discover_models",
+        lambda: {"gemma-x": {"ir": "unused", "kind": "vlm"}},
+    )
+    monkeypatch.setattr(serve, "_get_tokenizer", lambda model: tokenizer)
+
+    transport = httpx.ASGITransport(app=serve.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gemma-x",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "file:///no/such/image.png"},
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "unloadable_image"
+    assert error["failures"] and "no such file" in error["failures"][0]
+    assert "misaligned" in error["message"]
 
 
 @pytest.mark.asyncio

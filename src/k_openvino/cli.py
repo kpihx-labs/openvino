@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Annotated
 
 import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
 
+from k_openvino.chat_template import normalize_for_engine
 from k_openvino.config import CONFIG
+from k_openvino.export_env import (
+    validate_weight_format,
+)
+from k_openvino.hub import (
+    cache_entry_name,
+    canonical_repo_id,
+    duplicate_cache_entries,
+    hub_cache_dir,
+    local_model_name,
+)
+from k_openvino.model_source import resolve_source
+from k_openvino.source_executors import SourceExecutorFactory
 
 app = typer.Typer(help="OpenVINO — local LLM (Ollama-like CLI)", add_completion=False)
 server_app = typer.Typer(help="Manage the OpenVINO server (systemd)")
@@ -40,9 +56,8 @@ def _models_dir() -> Path:
 
 
 def _local_name(arg: str) -> str:
-    if "/" in arg:
-        return arg.split("/")[-1].lower().replace("_", "-")
-    return arg.lower().replace(":", "-")
+    """Local model directory name. Single source of truth: `hub.local_model_name`."""
+    return local_model_name(arg)
 
 
 def _hf_id(arg: str, hf_opt: str | None) -> str:
@@ -157,6 +172,45 @@ def _patch_activations_scale_factor(dest: Path) -> None:
                 f"[dim]✓ Patched {xml_name} ACTIVATIONS_SCALE_FACTOR 8.0 → {target}[/dim]"
             )
             return
+
+
+def _normalize_exported_chat_template(dest: Path) -> None:
+    """Make the exported chat template parseable by the engine, on disk.
+
+    `openvino_genai` renders templates with minijinja, which rejects the
+    Python-style implicit string concatenation that real Hugging Face templates
+    use. Two adjacent literals are enough to make the WHOLE template fail to
+    parse, and a template that cannot parse makes every request for that model
+    return an opaque 500, including plain text prompts that never reach the
+    offending branch. Measured on gemma-4-12b-it: 2 literals, model unusable.
+
+    The merge is semantically identity (in Jinja, adjacent literals ARE implicit
+    concatenation), and it is done here as well as at load time so the artefact
+    on disk is engine-ready and does not depend on a runtime rescue.
+
+    Log-and-continue: a template that cannot be normalised is a problem, but it is
+    not a reason to throw away a successful multi-gigabyte export.
+    """
+    template_file = dest / "chat_template.jinja"
+    if not template_file.exists():
+        return
+    try:
+        source = template_file.read_text()
+    except OSError as exc:
+        console.print(f"[yellow]! could not read {template_file.name}: {exc}[/yellow]")
+        return
+    normalized, joins = normalize_for_engine(source)
+    if not joins:
+        return
+    try:
+        template_file.write_text(normalized)
+    except OSError as exc:
+        console.print(f"[yellow]! could not write {template_file.name}: {exc}[/yellow]")
+        return
+    console.print(
+        f"[dim]✓ Normalised {template_file.name}: merged {joins} implicitly "
+        f"concatenated string literal(s) that minijinja cannot parse[/dim]"
+    )
 
 
 def _hf_accurate_size(api: object, hf_id: str) -> int | None:
@@ -305,12 +359,51 @@ def pull(
         None,
         "--weight-format",
         "-w",
-        help="Override weight format (default for multimodal: OPENVINO_WEIGHT_FORMAT or int4)",
+        help=(
+            "Weight format: fp32, fp16, int8, int4 "
+            f"(default: {CONFIG.weight_format_env} or {CONFIG.weight_format_default})"
+        ),
+    ),
+    transformers_spec: str | None = typer.Option(
+        None,
+        "--transformers",
+        "-T",
+        help=(
+            "Force the transformers spec used by the export environment "
+            "(e.g. '==5.0.0'). Default: derived from the bounds the export tool "
+            "declares for this architecture"
+        ),
+    ),
+    trust_remote_code: bool = typer.Option(
+        False,
+        "--trust-remote-code",
+        "-R",
+        help="Allow custom model code from the Hub (required for LFM3, Qwen-VL, etc.)",
+    ),
+    # Source strategy
+    source: str = typer.Option(
+        "auto",
+        "--source",
+        "-S",
+        help="Source strategy: auto, export, preexported, preexported-partial",
+        case_sensitive=False,
+    ),
+    allow_patterns: str | None = typer.Option(
+        None,
+        "--allow-patterns",
+        help="Comma-separated glob patterns for preexported download (e.g. 'openvino_*,chat_template*,tokenizer*,config.json')",
     ),
 ) -> None:
-    """Export a Hugging Face model to OpenVINO IR (like ollama pull) — strict by default, safe only."""
+    """Export a Hugging Face model to OpenVINO IR (like ollama pull) — strict by default, safe only.
+
+    Source strategies:
+    - auto: detect from Hub repo contents (default)
+    - export: force optimum-cli export from PyTorch weights
+    - preexported: download complete pre-exported IR (OpenVINO/*-ov style)
+    - preexported-partial: download IR + annex weights (audio_tokenizer, tokenizer, etc.)
+    """
     hf_id = _hf_id(name, hf)
-    local = _local_name(name if "/" not in name else hf_id)
+    local = local_model_name(name if "/" not in name else hf_id)
     dest = _models_dir() / local
     if dest.exists() and _has_ir(dest):
         console.print(
@@ -319,7 +412,22 @@ def pull(
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    # Probe HF once (size + config structure) for safety gates and export task selection
+    # Canonicalise the repo id BEFORE anything touches the Hub.
+    canonical = canonical_repo_id(hf_id)
+    if canonical and canonical != hf_id:
+        console.print(
+            f"[dim]canonical repo id: {hf_id} -> {canonical} "
+            f"(single cache entry, no duplication)[/dim]"
+        )
+        hf_id = canonical
+    for stale in duplicate_cache_entries(hf_id):
+        console.print(
+            f"[yellow]Duplicate Hub cache found: {stale} "
+            f"(same model, different spelling of the id). "
+            f"Remove it to reclaim the space: rm -r '{stale}'[/yellow]"
+        )
+
+    # Probe HF once for metadata
     model_size = None
     model_type = None
     hf_config: dict | None = None
@@ -338,12 +446,10 @@ def pull(
         pass
     is_multimodal = _config_is_multimodal(hf_config, sibling_names=sibling_names)
 
-    # ── Strict, flexible, dynamic safety checks (disk/RAM/GPU) — block by default if not safe ──
-    if not force:
-        # PC caps (dynamic, no hardcoding)
+    # ── Safety checks (only for export source; preexported bypasses disk/RAM checks) ──
+    if not force and source in ("auto", "export"):
         import shutil as _shutil2
 
-        # Disk avail for models + HF cache (conservative: need 2× model size + 2GB margin)
         models_dir = _models_dir()
         hf_cache_dir = Path.home() / ".cache/hf-export"
         try:
@@ -360,17 +466,15 @@ def pull(
             disk_avail = min(models_avail, cache_avail)
         except Exception:  # noqa: BLE001
             disk_avail = 0
-        # RAM avail
         ram_avail = 0
         try:
             with open("/proc/meminfo") as f:
                 for line in f:
                     if line.startswith("MemAvailable:"):
-                        ram_avail = int(line.split()[1]) * 1024  # kB → bytes
+                        ram_avail = int(line.split()[1]) * 1024
                         break
         except Exception:  # noqa: BLE001, S110
             pass
-        # GPU — dynamic, not hardcoded for one machine (shared memory = RAM on Arc, else VRAM)
         gpu_name = "unknown"
         try:
             lspci = subprocess.run(
@@ -382,7 +486,6 @@ def pull(
                 gpu_name = "Intel iGPU"
         except Exception:  # noqa: BLE001, S110
             pass
-        # Optional type allowlist only when OPENVINO_COMPATIBLE_TYPES is set (no baked-in families)
         allowlist = _optional_type_allowlist()
         if allowlist is not None and model_type and model_type not in allowlist:
             console.print(
@@ -392,9 +495,7 @@ def pull(
                 "[dim]Unset OPENVINO_COMPATIBLE_TYPES to allow any type, or use --force[/dim]"
             )
             sys.exit(1)
-        # Size checks (conservative: need disk 2× size + RAM 1.5× size)
         if model_size:
-            # Dynamic, not hardcoded for one machine — override via OPENVINO_* env
             disk_factor = float(os.environ.get("OPENVINO_DISK_FACTOR", "2.0"))
             ram_factor = float(os.environ.get("OPENVINO_RAM_FACTOR", "1.5"))
             disk_margin = int(os.environ.get("OPENVINO_DISK_MARGIN_GB", "2")) * 1024**3
@@ -404,157 +505,206 @@ def pull(
             size_gb = model_size / 1024**3
             disk_gb = disk_avail / 1024**3
             ram_gb = ram_avail / 1024**3
-            # Disk check
             if disk_avail < need_disk:
                 console.print(
                     f"[red]✗ pull bloqué — disque insuffisant: {size_gb:.1f}G model → besoin ~{need_disk / 1024**3:.1f}G, dispo {disk_gb:.1f}G[/red]"
                 )
                 console.print(
-                    f"[dim]Modèle: {hf_id} ({size_gb:.1f}G), disque dispo: {disk_gb:.1f}G (besoin 2× + 2G). Nettoie ou utilise --force[/dim]"
-                )
-                console.print(
-                    "[dim]Hier Qwen/Qwen3-8B (16G) a rempli le disque (5G dispo) et a OOM le PC — bloqué par défaut pour sûreté.[/dim]"
+                    "[dim]Modèle: {hf_id} ({size_gb:.1f}G), disque dispo: {disk_gb:.1f}G. Nettoie ou utilise --force[/dim]"
                 )
                 sys.exit(1)
-            # RAM check (Arc shares RAM, so RAM ≈ VRAM)
             if ram_avail and ram_avail < need_ram:
                 console.print(
                     f"[red]✗ pull bloqué — RAM insuffisante: {size_gb:.1f}G model → besoin ~{need_ram / 1024**3:.1f}G, dispo {ram_gb:.1f}G ({gpu_name})[/red]"
                 )
-                console.print(
-                    "[dim]Utilise --force pour forcer, mais risque OOM et plantage PC (comme hier avec 8B)[/dim]"
-                )
+                console.print("[dim]Utilise --force pour forcer, mais risque OOM[/dim]")
                 sys.exit(1)
             console.print(
                 f"[dim]✓ Check strict: {size_gb:.1f}G model, disque {disk_gb:.1f}G, RAM {ram_gb:.1f}G, GPU {gpu_name} — sûr[/dim]"
             )
-    # Hint if unauthenticated (rate-limit causes 0% + incomplete total)
+
+    # Auth hint
     if (
         not os.environ.get("HF_TOKEN")
         and not (Path.home() / ".cache/huggingface/token").exists()
     ):
         console.print(
-            "[yellow]Note: HF_TOKEN not set — unauthenticated pull will be rate-limited (1-2 MB/s) and show `incomplete total` + `Fetching 0/5` until first shard completes.[/yellow]"
+            "[yellow]Note: HF_TOKEN not set — unauthenticated pull will be rate-limited.[/yellow]"
         )
         console.print(
-            "[dim]Fix: `hf auth login` (nouveau) ou `HF_TOKEN` dans ~/.agents/.env[/dim]"
+            "[dim]Fix: `hf auth login` ou `HF_TOKEN` dans ~/.agents/.env[/dim]"
         )
-    # Export task + weight format: structural multimodal detection, CLI/env overrides
+
+    # Resolve source strategy
     export_task = task or (
         "image-text-to-text" if is_multimodal else "text-generation-with-past"
     )
-    export_wf = weight_format
-    if export_wf is None and is_multimodal:
-        export_wf = os.environ.get("OPENVINO_WEIGHT_FORMAT", "int4").strip() or "int4"
-    if is_multimodal:
-        console.print(
-            f"[dim]Multimodal config detected → task={export_task}"
-            + (f", weight-format={export_wf}" if export_wf else "")
-            + "[/dim]"
-        )
-    # Locate optimum-cli robustly (project venv, uv tool venv, or PATH)
-    import shutil as _shutil
+    env_wf = os.environ.get(CONFIG.weight_format_env, "").strip()
+    raw_wf = weight_format or env_wf or CONFIG.weight_format_default
+    try:
+        export_wf = validate_weight_format(raw_wf)
+    except ValueError as exc:
+        console.print(f"[red]✗ {exc}[/red]")
+        sys.exit(2)
+    wf_origin = (
+        "--weight-format"
+        if weight_format
+        else CONFIG.weight_format_env
+        if env_wf
+        else "default"
+    )
+    console.print(
+        f"[dim]{'Multimodal' if is_multimodal else 'Text'} model →"
+        f" task={export_task}, weight-format={export_wf} (from {wf_origin})[/dim]"
+    )
 
-    which = _shutil.which("optimum-cli")
-    candidates: list[Path] = [
-        Path.home() / "KpihX-Labs/AI/openvino/.venv/bin/optimum-cli",
-        Path.home() / ".local/share/uv/tools/k-openvino/bin/optimum-cli",
-        Path.home() / ".local/share/openvino/venv/bin/optimum-cli",
-    ]
-    if which:
-        candidates.append(Path(which))
-    optimum = next((p for p in candidates if p.exists() and p.is_file()), None)
-    use_uv_run = optimum is None
-    cmd: list[str]
-    if use_uv_run:
-        cmd = [
-            "uv",
-            "run",
-            "--project",
-            str(Path.home() / "KpihX-Labs/AI/openvino"),
-            "optimum-cli",
-            "export",
-            "openvino",
-            "--model",
-            hf_id,
-            "--task",
-            export_task,
-        ]
-    else:
-        cmd = [
-            str(optimum),
-            "export",
-            "openvino",
-            "--model",
-            hf_id,
-            "--task",
-            export_task,
-        ]
-    if export_wf:
-        cmd.extend(["--weight-format", export_wf])
-    cmd.append(str(dest))
-    console.print(f"[bold]Pulling[/bold] {hf_id} → [cyan]{dest}[/cyan]")
-    console.print(f"[dim]{' '.join(cmd)}[/dim]")
-    env = os.environ.copy()
-    # Persistent HF cache — NEVER wiped on success/failure (a previous finally
-    # rmtree deleted a full 23.9G download after an export iostream failure).
-    hf_cache = Path.home() / ".cache/hf-export"
-    hf_cache.mkdir(parents=True, exist_ok=True)
-    env["HF_HOME"] = str(hf_cache)
-    # INT4 export writes a TemporaryDirectory FP16 IR under TMPDIR. Default
-    # /tmp is often tmpfs (~16G) — too small for mid-size multimodal IR; the
-    # write then fails with RuntimeError: basic_ios::clear: iostream error
-    # (optimum-intel#1707). Force a disk-backed TMPDIR under $HOME.
-    export_tmp = Path.home() / ".cache/openvino-export-tmp"
-    export_tmp.mkdir(parents=True, exist_ok=True)
-    env["TMPDIR"] = str(export_tmp)
-    env["TMP"] = str(export_tmp)
-    env["TEMP"] = str(export_tmp)
+    # Build ModelSource and execute
     try:
-        tmp_free = shutil.disk_usage(export_tmp).free
-    except Exception:  # noqa: BLE001
-        tmp_free = 0
-    # FP16 intermediate ≈ model size; need headroom for NNCF rewrite.
-    min_tmp = int((model_size or 0) * 1.5) if model_size else 40 * (1024**3)
-    if tmp_free and tmp_free < min_tmp and not force:
-        console.print(
-            f"[red]✗ pull bloqué — TMPDIR {export_tmp} free "
-            f"{tmp_free / 1e9:.1f}G < need ~{min_tmp / 1e9:.1f}G "
-            f"(INT4 needs disk-backed temp, not /tmp tmpfs)[/red]"
+        source_obj = resolve_source(
+            hf_id=hf_id,
+            local_name=local,
+            dest=dest,
+            force=force,
+            source_arg=source.lower(),
+            siblings=sibling_names,
+            task=export_task,
+            weight_format=export_wf,
+            trust_remote_code=trust_remote_code,
+            transformers_spec=transformers_spec or "",
+            allow_patterns=allow_patterns,
         )
-        sys.exit(1)
-    # Fix: HF_HOME override hides token at ~/.cache/huggingface/token → ensure HF_TOKEN is set
-    if not env.get("HF_TOKEN"):
-        token_path = Path.home() / ".cache/huggingface/token"
-        if token_path.exists():
-            try:
-                env["HF_TOKEN"] = token_path.read_text().strip()
-            except Exception:  # noqa: BLE001, S110
-                pass
-        try:
-            for src_name in ("token", "stored_tokens"):
-                src = Path.home() / ".cache/huggingface" / src_name
-                dst = hf_cache / src_name
-                if src.exists() and not dst.exists():
-                    shutil.copy(src, dst)
-        except Exception:  # noqa: BLE001, S110
-            pass
-    console.print(f"[dim]HF_HOME={hf_cache}  TMPDIR={export_tmp}[/dim]")
+    except ValueError as exc:
+        console.print(f"[red]✗ {exc}[/red]")
+        sys.exit(2)
+
+    console.print(f"[dim]Source strategy: {source_obj.type.value}[/dim]")
+    if source_obj.allow_patterns:
+        console.print(
+            f"[dim]Allow patterns: {', '.join(source_obj.allow_patterns)}[/dim]"
+        )
+
+    executor = SourceExecutorFactory.create(source_obj)
     try:
-        subprocess.run(cmd, check=True, env=env)
-        _patch_activations_scale_factor(dest)
-        console.print(
-            f"[green]✓ {local} ready[/green] — try: openvino ls  &&  curl {_url()}/v1/models"
-        )
-    except subprocess.CalledProcessError as e:
-        console.print(f"[red]pull failed: {e}[/red]")
-        console.print(
-            f"[yellow]HF cache kept at {hf_cache} (retry will reuse weights). "
-            f"Partial IR at {dest} removed.[/yellow]"
-        )
+        executor.execute()
+    except Exception as e:  # noqa: BLE001 - CLI boundary reports every executor failure
+        console.print(f"[red]pull failed: {type(e).__name__}: {e}[/red]")
         if dest.exists():
             shutil.rmtree(dest, ignore_errors=True)
         sys.exit(1)
+
+    # Post-process (patches + normalize) for all source types
+    _patch_activations_scale_factor(dest)
+    _normalize_exported_chat_template(dest)
+
+    console.print(
+        f"[green]✓ {local} ready[/green] — try: openvino ls  &&  curl {_url()}/v1/models"
+    )
+
+
+@app.command("cache")
+def cache_cmd(
+    fix: bool = typer.Option(
+        False,
+        "--fix",
+        help="Move duplicates to the trash (never a permanent delete)",
+    ),
+) -> None:
+    """Audit the Hugging Face download cache for case-duplicated model entries.
+
+    The Hub cache is keyed on the exact repo id, case included, so a differently
+    spelled id fills a second directory with the same weights. Pulls no longer
+    create that situation (`pull` canonicalises the id first), but damage done
+    before that rule existed stays on disk until it is removed. This reports it,
+    grouped by model, newest first.
+    """
+    root = hub_cache_dir()
+    if not root.is_dir():
+        console.print(f"[dim]No Hub cache at {root}[/dim]")
+        return
+
+    groups: dict[str, list[Path]] = {}
+    for entry in sorted(root.iterdir()):
+        if entry.is_dir() and entry.name.startswith("models--"):
+            groups.setdefault(entry.name.lower(), []).append(entry)
+
+    table = Table(title=f"Hub cache @ {root}")
+    table.add_column("MODEL")
+    table.add_column("SPELLING")
+    table.add_column("SIZE", justify="right")
+    table.add_column("STATUS")
+    duplicates: list[Path] = []
+    for entries in groups.values():
+        entries.sort(key=lambda p: (p.name != _canonical_spelling(p.name), p.name))
+        for index, entry in enumerate(entries):
+            size = _du_summary(entry)
+            if len(entries) > 1 and index > 0:
+                duplicates.append(entry)
+                status = "[red]DUPLICATE[/red]"
+            elif len(entries) > 1:
+                status = "[green]keep[/green]"
+            else:
+                status = "[dim]single[/dim]"
+            table.add_row(
+                entries[0].name.removeprefix("models--").replace("--", "/"),
+                entry.name,
+                size,
+                status,
+            )
+    console.print(table)
+
+    if not duplicates:
+        console.print("[green]No case-duplicated cache entry.[/green]")
+        return
+    console.print(f"[yellow]{len(duplicates)} duplicate(s) found.[/yellow]")
+    for dup in duplicates:
+        if not fix:
+            console.print(f"  rm -r '{dup}'")
+    if not fix:
+        console.print(
+            "[dim]Run `openvino cache --fix` to move them to the trash "
+            "(recoverable), or copy the rm command above.[/dim]"
+        )
+        return
+    _trash_duplicates(duplicates)
+
+
+def _canonical_spelling(entry_name: str) -> str:
+    """Best-effort canonical spelling of a cache entry name via the Hub."""
+    repo_id = entry_name.removeprefix("models--").replace("--", "/")
+    return cache_entry_name(canonical_repo_id(repo_id)).lower()
+
+
+def _du_summary(path: Path) -> str:
+    total = 0
+    for child in path.rglob("*"):
+        if child.is_file() and not child.is_symlink():
+            total += child.stat().st_size
+    return f"{total / 1024**3:.1f} GB"
+
+
+def _trash_duplicates(duplicates: list[Path]) -> None:
+    """Move duplicates to the trash, never a permanent delete.
+
+    Uses the same `trash-put` mechanism as the shell `rm` wrapper so the action
+    stays recoverable. Refuses, loudly, when the tool is absent rather than
+    falling back to a permanent delete.
+    """
+    if shutil.which("trash-put") is None:
+        console.print(
+            "[red]trash-put not found: refusing to delete permanently.[/red] "
+            "Install trash-cli, or remove the paths above by hand through the "
+            "trash-aware `rm` wrapper."
+        )
+        sys.exit(1)
+    for dup in duplicates:
+        result = subprocess.run(
+            ["trash-put", str(dup)], capture_output=True, text=True, check=False
+        )
+        if result.returncode == 0:
+            console.print(f"[green]✓ trashed {dup}[/green]")
+        else:
+            console.print(f"[red]✗ {dup}: {result.stderr.strip()}[/red]")
+    console.print("[dim]Reclaim the space with `rm empty` once reviewed.[/dim]")
 
 
 @app.command("rm")
@@ -765,27 +915,309 @@ def show(name: str = typer.Argument(..., help="Model name")) -> None:
         )
 
 
+def _server_capabilities(name: str, url: str) -> dict:
+    """Read one model's capability block from the server, or an empty mapping.
+
+    The server is the single source of truth for what a model can accept, so the
+    CLI asks it instead of hardcoding its own copy of the rules. Any failure
+    returns {} and the server will still refuse what it cannot do.
+
+    Args:
+        name: Model name.
+        url: Server base URL.
+
+    Returns:
+        The model's entry from ``/v1/model/info``, or {} when unreachable.
+
+    Examples:
+        >>> _server_capabilities("gemma-4-12b-it", "http://127.0.0.1:11437")["pipeline_kind"]
+        'vlm'
+
+        >>> _server_capabilities("missing", "http://127.0.0.1:11437")
+        {}
+    """
+    try:
+        r = httpx.get(f"{url}/v1/model/info", timeout=10.0)
+        r.raise_for_status()
+        for entry in r.json().get("data", []):
+            # /v1/model/info nests the payload: {"model_name": ..., "model_info": {...}}
+            if entry.get("model_name") == name:
+                info = entry.get("model_info") or {}
+                return info if isinstance(info, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+    return {}
+
+
+def _classify_file(path: Path, caps: dict) -> tuple[str, str]:
+    """Classify a file as text or as a media family, using the server's own lists.
+
+    Args:
+        path: File to classify.
+        caps: Capability block from the server, holding the extension lists.
+
+    Returns:
+        ``("text", "text")``, ``("media", family)``, or ``("unsupported", ext)``
+        when the extension is in neither list.
+
+    Examples:
+        >>> _classify_file(Path("a.md"), {"text_extensions": [".md"]})
+        ('text', 'text')
+
+        >>> _classify_file(Path("a.docs"), {"text_extensions": [".md"]})
+        ('unsupported', '.docs')
+    """
+    ext = path.suffix.lower()
+    if ext in caps.get("text_extensions", list(CONFIG.text_extensions)):
+        return ("text", "text")
+    for family, exts in (
+        caps.get("media_extensions") or CONFIG.media_extensions
+    ).items():
+        if ext in exts:
+            return ("media", family)
+    return ("unsupported", ext)
+
+
+def _read_text_files(paths: list[Path]) -> str:
+    """Concatenate text files into one block, each with its path as a header.
+
+    Args:
+        paths: Text files to read, in the order given on the command line.
+
+    Returns:
+        One string, files separated by a blank line and headed by ``### FILE:``.
+
+    Examples:
+        >>> _read_text_files([])
+        ''
+
+        >>> _read_text_files([Path("/tmp/a.md")]).startswith("### FILE: /tmp/a.md")
+        True
+    """
+    blocks = [f"### FILE: {p}\n\n{p.read_text(errors='replace')}" for p in paths]
+    return "\n\n".join(blocks)
+
+
+def _media_part(path: Path, family: str) -> dict:
+    """Build the OpenAI content part for one media file, embedding it inline.
+
+    Args:
+        path: Media file to attach.
+        family: ``"image"``, ``"video"`` or ``"audio"``.
+
+    Returns:
+        A content part dict in the OpenAI multimodal shape.
+
+    Examples:
+        >>> _media_part(Path("/tmp/a.png"), "image")["type"]
+        'image_url'
+
+        >>> _media_part(Path("/tmp/a.wav"), "audio")["type"]
+        'input_audio'
+    """
+    mime = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+    payload = f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
+    if family == "image":
+        return {"type": "image_url", "image_url": {"url": payload}}
+    if family == "video":
+        return {"type": "video_url", "video_url": {"url": payload}}
+    return {"type": "input_audio", "input_audio": {"data": payload}}
+
+
 @app.command("run")
 def run(
-    name: str = typer.Argument(..., help="Model name"),
-    prompt: str = typer.Argument(..., help="Prompt"),
+    name: Annotated[str, typer.Argument(help="Model name")],
+    prompt: Annotated[
+        str | None, typer.Argument(help="Prompt text (or use -p)")
+    ] = None,
+    prompt_opt: Annotated[
+        str | None,
+        typer.Option(
+            "-p", "--prompt", help="Prompt text (same as the positional form)"
+        ),
+    ] = None,
+    text: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "-t", "--text", help="Text file to inject as context (repeatable)"
+        ),
+    ] = None,
+    media: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "-m", "--media", help="Media file to attach (repeatable, numbered)"
+        ),
+    ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens", help="Response cap; omitted lets the server decide"
+        ),
+    ] = None,
+    temperature: Annotated[
+        float | None,
+        typer.Option(
+            "--temperature", help="Sampling temperature; omitted lets the server decide"
+        ),
+    ] = None,
+    show_prompt: Annotated[
+        bool,
+        typer.Option("--show-prompt", help="Print the assembled request and exit"),
+    ] = False,
 ) -> None:
-    """Quick chat test via the server (like ollama run)."""
+    """One-shot request, exactly like any other client.
+
+    Text files are concatenated into one system message; media files are attached
+    in the order given, so a prompt can refer to them by their 1-based position
+    ("the second image"). Nothing is hardcoded here: response cap and sampling are
+    left to the server unless you pass them, so the CLI behaves the same as HTTP.
+
+    Anything the model cannot accept is REFUSED with an explicit message rather
+    than ignored, and a server refusal is printed in full.
+    """
     url = _url()
+    prompt_text = prompt_opt or prompt
+    text_files = list(text or [])
+    media_files = list(media or [])
+
+    caps = _server_capabilities(name, url)
+    supported_media = list(caps.get("supported_media") or [])
+
+    # Validate every file BEFORE the round trip, and say why a file is refused.
+    for p in [*text_files, *media_files]:
+        if not p.exists():
+            console.print(f"[red]run failed: file not found: {p}[/red]")
+            raise typer.Exit(1)
+
+    for p in media_files:
+        kind, family = _classify_file(p, caps)
+        if kind == "unsupported":
+            known = sorted(
+                {
+                    e
+                    for exts in (
+                        caps.get("media_extensions") or CONFIG.media_extensions
+                    ).values()
+                    for e in exts
+                }
+                | set(caps.get("text_extensions") or CONFIG.text_extensions)
+            )
+            console.print(
+                f"[red]run failed: unsupported file type '{p.suffix}' for {p}.[/red]"
+            )
+            console.print(f"[dim]known extensions: {', '.join(known)}[/dim]")
+            raise typer.Exit(1)
+        if kind == "text":
+            console.print(
+                f"[red]run failed: {p} is a text file; pass it with -t/--text, "
+                f"not -m/--media.[/red]"
+            )
+            raise typer.Exit(1)
+        if caps and family not in supported_media:
+            console.print(
+                f"[red]run failed: model '{name}' cannot read {family} "
+                f"({p.name}).[/red]"
+            )
+            console.print(
+                f"[dim]supported media for this model: "
+                f"{', '.join(supported_media) or 'none'}; text is always supported."
+                f"[/dim]"
+            )
+            console.print(
+                "[dim]The request was refused locally so you never receive an "
+                "answer computed without this file.[/dim]"
+            )
+            raise typer.Exit(1)
+        if not caps:
+            # Capabilities unreadable (server unreachable or older build): do NOT
+            # guess and refuse. Send it and let the server, which owns the rules,
+            # answer with its own explicit refusal.
+            console.print(
+                f"[yellow]warning: could not read model capabilities; sending {family} "
+                f"({p.name}) and letting the server decide.[/yellow]"
+            )
+
+    for p in text_files:
+        kind, _ = _classify_file(p, caps)
+        if kind == "unsupported":
+            console.print(
+                f"[red]run failed: unsupported text file type '{p.suffix}' for {p}.[/red]"
+            )
+            raise typer.Exit(1)
+
+    # Assemble: text files become the system context, media are numbered so the
+    # prompt can point at them by position.
+    messages: list[dict] = []
+    system_block = _read_text_files(text_files)
+    if system_block:
+        messages.append({"role": "system", "content": system_block})
+
+    user_parts: list[dict] = []
+    if prompt_text:
+        user_parts.append({"type": "text", "text": prompt_text})
+    if media_files:
+        console.print("[dim]attached media (reference them by number):[/dim]")
+        for i, p in enumerate(media_files, start=1):
+            _, family = _classify_file(p, caps)
+            user_parts.append(_media_part(p, family))
+            console.print(f"[dim]  {i}: {p.name} [{family}][/dim]")
+    if not user_parts:
+        user_parts.append({"type": "text", "text": "Describe the provided content."})
+    messages.append({"role": "user", "content": user_parts})
+
+    body: dict = {"model": name, "messages": messages}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if temperature is not None:
+        body["temperature"] = temperature
+
+    if show_prompt:
+        shown = dict(body)
+        for m in shown["messages"]:
+            if isinstance(m.get("content"), list):
+                m["content"] = [
+                    {
+                        k: (
+                            v[:60] + "..."
+                            if k == "url" and isinstance(v, str) and len(v) > 60
+                            else v
+                        )
+                        for k, v in part.items()
+                    }
+                    for part in m["content"]
+                ]
+        console.print_json(json.dumps(shown))
+        return
+
     try:
-        r = httpx.post(
-            f"{url}/v1/chat/completions",
-            json={
-                "model": name,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 256,
-            },
-            timeout=120.0,
-        )
-        r.raise_for_status()
+        r = httpx.post(f"{url}/v1/chat/completions", json=body, timeout=600.0)
+        if r.status_code != 200:
+            # Surface the server's own diagnosis: it is the actionable part.
+            try:
+                err = r.json().get("error", {})
+                console.print(f"[red]run failed: HTTP {r.status_code}[/red]")
+                console.print(
+                    f"[red]  {err.get('type', 'error')}: {err.get('message', r.text)}[/red]"
+                )
+                if err.get("action"):
+                    console.print(f"[yellow]  action: {err['action']}[/yellow]")
+            except Exception:  # noqa: BLE001
+                console.print(f"[red]run failed: HTTP {r.status_code}: {r.text}[/red]")
+            raise typer.Exit(1)
         j = r.json()
-        text = j["choices"][0]["message"]["content"]
-        console.print(f"[bold cyan]{name}:[/bold cyan] {text}")
+        body_json = j["choices"][0]["message"]
+        answer = body_json.get("content") or body_json.get("reasoning_content") or ""
+        metrics = j.get("metrics", {})
+        console.print(f"[bold cyan]{name}:[/bold cyan] {answer}")
+        if metrics:
+            console.print(
+                f"[dim]device={metrics.get('device')} prefill={metrics.get('prefill_ms')}ms "
+                f"total={metrics.get('total_ms')}ms "
+                f"tokens={j.get('usage', {}).get('completion_tokens')} "
+                f"tok_per_s={metrics.get('tokens_per_s')}[/dim]"
+            )
+    except typer.Exit:
+        raise
     except Exception as e:  # noqa: BLE001
         console.print(f"[red]run failed: {e}[/red]")
         sys.exit(1)

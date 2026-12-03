@@ -1,18 +1,23 @@
 [project]
 name        = "k-openvino"
-version     = "0.5.0"
+version     = "0.9.5"
 description = "OpenVINO GenAI OpenAI-compatible server + CLI (sovereign local LLM)"
 authors     = [{ name = "KAMDEM Ivann", email = "kapoivha@gmail.com" }]
 readme      = "README.md"
 license     = { text = "MIT" }
 requires-python = ">=3.12"
 
+# Runtime dependencies ONLY. The export toolchain (optimum-intel, transformers,
+# torch) is deliberately absent: exporting is a build step whose version
+# constraints are declared PER ARCHITECTURE by optimum-intel, and those windows
+# are mutually exclusive across families (measured: qwen3_vl caps at
+# transformers 5.0 while gemma4_unified requires 5.10). Keeping the build tools
+# in this environment is what made one model exportable and the next impossible,
+# after the checkpoint had already been downloaded. Every export now runs in a
+# dedicated uv environment derived at export time. See `export_env.py` and the
+# export tool pins in `config.py`.
 dependencies = [
     "openvino-genai==2026.3.1",
-    "optimum-intel==2.1.0",
-    # transformers>=5.10 required for recent multimodal HF architectures that
-    # optimum-intel 2.1.0 still declares as transformers<5.6 — see override below.
-    "transformers>=5.10.0,<5.11",
     "pillow",
     "numpy",
     "fastapi",
@@ -29,12 +34,6 @@ openvino = "k_openvino.cli:app"
 
 [tool.uv]
 package = true
-# Force transformers 5.10 despite optimum-intel 2.1.0's declared <5.6 upper bound.
-# Needed so export can load recent multimodal architectures; GenAI LLM IR serve
-# path does not depend on this pin for already-exported models.
-override-dependencies = [
-    "transformers>=5.10.0,<5.11",
-]
 
 [build-system]
 requires      = ["uv_build>=0.10.3,<0.11.0"]

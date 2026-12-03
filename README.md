@@ -4,9 +4,27 @@ OpenAI-compatible server + Ollama-like CLI for Qwen3 and other text models expor
 
 ## Stack
 
-- Python 3.12, `uv`, `openvino-genai==2026.3.1`, `optimum-intel==2.1.0`, `transformers`, `fastapi` + `uvicorn`, `huggingface_hub`, `httpx`, `typer`, `rich`, `python-dotenv`
+- Python 3.12, `uv`, `openvino-genai==2026.3.1`, `fastapi` + `uvicorn`, `huggingface_hub`, `httpx`, `typer`, `rich`, `python-dotenv`
 - `src/openvino/config.py` — plain frozen dataclass (no YAML)
 - `CONTRACT.md` — source of truth
+
+### Runtime vs export toolchain: two environments, on purpose
+
+The runtime declares **no** export tool. Exporting a checkpoint to IR is a build step whose
+`transformers` window is declared **per architecture** by `optimum-intel`, and those windows are
+mutually exclusive: measured on this stack, `qwen3_vl` caps at `transformers 5.0` while
+`gemma4_unified` requires `5.10`. Sharing one environment makes one model exportable and the next
+impossible, and the failure only surfaces after the multi-gigabyte checkpoint download.
+
+So `optimum-intel`, `transformers` and `torch` live in dedicated, `uv`-cached environments built at
+export time by `src/k_openvino/export_env.py`, which derives the version window from the bounds the
+export tool itself declares for the target architecture. The pins for those tools live in
+`config.py` (`export_tool_versions`), never in `pyproject.toml`. Every export writes
+`export.provenance.json` next to the IR, recording the architecture, task, weight format, the
+derived version window and the versions actually resolved.
+
+`openvino pull` prints the whole resolution before downloading anything, and `--transformers/-T`
+forces a window on purpose.
 
 ## Install
 
@@ -131,6 +149,57 @@ POST /v1/chat/completions
 That is why the resident memory is one copy and not two, and why
 `POST /v1/unload` simply shuts the worker down (the next request respawns it
 lazily).
+
+## One-shot with context files
+
+`openvino run` reads files directly. Text files become ONE system message, media are attached in
+order and numbered so the prompt can point at them by position:
+
+```bash
+# text files as system context (repeatable)
+openvino run gemma-4-12b-it -p "What is the codename?" -t /tmp/ctx.md -t /tmp/more.md
+
+# media attached and numbered, 1-based over the -m list
+openvino run gemma-4-12b-it -p "Describe image 1 in one sentence." -m /tmp/photo.png
+
+# inspect the assembled request without calling the model
+openvino run gemma-4-12b-it -p "..." -t /tmp/ctx.md -m /tmp/photo.png --show-prompt
+```
+
+`-t/--text` and `-m/--media` are separate on purpose: the media numbering stays unambiguous, and the
+CLI prints the mapping before answering. `--max-tokens` and `--temperature` are **omitted unless you
+pass them**, so the server's defaults and the model's overrides decide and the CLI behaves exactly
+like any other client.
+
+## Modalities and refusals
+
+What a model can accept is published on both model endpoints (`pipeline_kind`, `supported_media`,
+`text_extensions`, `media_extensions`), and anything else is **refused with an explicit error**
+rather than stripped: a part that is silently dropped would give you an answer computed without what
+you sent. Measured before that rule, a video and an audio part were both discarded and the model
+replied that it had received nothing.
+
+```
+pipeline kind   text   image   video   audio
+vlm              yes     yes      no      no
+llm              yes      no      no      no
+```
+
+The CLI refuses an unsupported file locally, before the round trip, and the server refuses it too if
+a client sends it anyway:
+
+```jsonc
+// HTTP 400
+{"error": {"type": "unsupported_modality",
+           "message": "model 'gemma-4-12b-it' cannot accept: video_url. ...",
+           "unsupported_parts": ["video_url"], "supported_media": ["image"],
+           "action": "send text plus only the supported media, ..."}}
+```
+
+A generation that stops making progress is also never waited on silently: after
+`worker_stall_seconds` with no token, the request fails with an explicit `WorkerStalled` error, the
+generation lock is released and the worker is recycled. That is a progress watchdog, not a
+generation timeout: every emitted token resets the clock.
 
 ## Development
 
